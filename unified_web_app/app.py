@@ -56,6 +56,7 @@ def create_app(test_config=None):
         SESSION_COOKIE_SAMESITE="Lax",
         PARTS_DEVICE_TOKEN=os.environ.get("PARTS_DEVICE_TOKEN", "").strip(),
         PARTS_SKIP_FACE_VERIFICATION=_env_flag("PARTS_SKIP_FACE_VERIFICATION"),
+        PARTS_NO_CAMERA_MODE=_env_flag("PARTS_NO_CAMERA_MODE", default=not testing),
         PARTS_TAG_TEST_ENABLED=_env_flag("PARTS_TAG_TEST_ENABLED", True),
         PARTS_TAG_FACE_TIMEOUT=os.environ.get("PARTS_TAG_FACE_TIMEOUT", "30"),
         PARTS_TAG_LOST_TIMEOUT=os.environ.get("PARTS_TAG_LOST_TIMEOUT", "8"),

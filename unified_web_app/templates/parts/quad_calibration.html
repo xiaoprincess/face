@@ -1,0 +1,462 @@
+{% extends "base.html" %}
+{% block title %}四点坐标标定{% endblock %}
+{% block page_styles %}
+<style>
+.quad-heading { display:flex; align-items:flex-end; justify-content:space-between; gap:20px; flex-wrap:wrap; margin-bottom:24px; }
+.quad-heading .actions { margin:0; flex-wrap:wrap; }
+.quad-layout { display:grid; grid-template-columns:minmax(0, 1.35fr) minmax(0, 1fr); gap:20px; align-items:start; }
+.quad-corners { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:14px; margin-bottom:18px; }
+.corner-box { padding:16px; border:1px solid var(--line); border-radius:18px; background:var(--subtle, #faf8fd); }
+.corner-box h3 { margin:0 0 10px; font-size:15px; display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.corner-pair { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:10px; }
+.corner-pair label, .demo-row label { margin:6px 0; font-size:12px; }
+.demo-row { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:14px; margin:12px 0; }
+.quad-advanced { margin:14px 0 18px; padding:12px 14px; border:1px dashed var(--line); border-radius:14px; background:var(--subtle, #faf8fd); }
+.quad-advanced summary { cursor:pointer; font-weight:600; font-size:13px; color:var(--accent-dark); }
+.quad-grid-3x3 { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:12px; margin-top:14px; }
+.quad-cell { padding:14px 12px; border:1px solid var(--line); border-radius:16px; background:var(--subtle, #faf8fd); display:flex; flex-direction:column; gap:6px; min-width:0; }
+.quad-cell-top { display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:12px; }
+.quad-cell-tag { font-weight:700; color:var(--accent-dark); font-size:15px; }
+.quad-cell-coords { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; color:var(--ink); overflow-wrap:anywhere; }
+.quad-svg-wrap { margin-top:14px; border:1px solid var(--line); border-radius:18px; background:var(--subtle, #faf8fd); padding:12px; }
+.quad-svg { width:100%; height:220px; display:block; }
+.cal-position-bar { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; padding:12px 14px; border-radius:14px; background:var(--tint, #eee8f9); color:var(--accent-dark); font-weight:650; margin-bottom:14px; }
+.cal-jog-grid { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:8px; margin-bottom:14px; }
+.cal-jog-grid .button { width:100%; justify-content:center; padding:8px 6px; font-size:12px; }
+.cal-fill-grid { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:8px; margin:12px 0; }
+.cal-fill-grid .button { width:100%; justify-content:center; }
+.cal-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
+.cal-status { margin-top:12px; padding:10px 12px; border-radius:12px; background:var(--subtle, #faf8fd); border:1px solid var(--line); font-size:13px; min-height:40px; }
+.cal-status.error { background:#fdeaea; border-color:#efcbd3; color:#9a2424; }
+.cal-status.ok { background:#e3f4ed; border-color:#bce3cf; color:#16623e; }
+.cabinet-ref { margin-top:14px; font-size:12px; color:var(--muted); line-height:1.7; }
+@media (max-width: 980px) {
+    .quad-layout { grid-template-columns:1fr; }
+}
+@media (max-width: 650px) {
+    .quad-corners, .demo-row, .corner-pair { grid-template-columns:1fr; }
+    .quad-grid-3x3 { gap:8px; }
+    .quad-cell { padding:10px 8px; }
+}
+</style>
+{% endblock %}
+{% block content %}
+<section class="section-heading quad-heading">
+    <div>
+        <span class="eyebrow">Admin · Quad Calibration</span>
+        <h1>四点坐标标定（无摄像头演示）</h1>
+        <p class="muted">设置四边形四个角点的云台角度后，9 个 AprilTag 将按 1 2 3 / 4 5 6 / 7 8 9 均匀插值分布。人脸识别阶段不拍照，云台转至人脸位置等待后自动转回。</p>
+    </div>
+    <div class="actions">
+        <a class="button" href="{{ url_for('parts.settings') }}">系统设置</a>
+        <a class="button" href="{{ url_for('parts.admin_dashboard') }}">返回后台</a>
+    </div>
+</section>
+
+<div class="quad-layout">
+    <section class="panel">
+        <h2>四边形四角坐标 &amp; 演示参数</h2>
+        <p class="meta">当前运行模式：
+            {% if no_camera_mode %}
+                <span class="badge approved">无摄像头演示模式已启用</span>
+            {% else %}
+                <span class="badge rejected">标准摄像头模式（PARTS_NO_CAMERA_MODE=false）</span>
+            {% endif %}
+            · 云台库：<span class="badge {{ 'approved' if hardware_status.pan_tilt.available else 'pending' }}">{{ hardware_status.pan_tilt.message }}</span>
+        </p>
+
+        <form method="post" action="{{ url_for('parts.quad_calibration') }}" id="quad-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="quad-corners">
+                <div class="corner-box">
+                    <h3><span>左上角（对应格 1）</span><span class="badge">TL</span></h3>
+                    <div class="corner-pair">
+                        <label>水平角度 pan (°)
+                            <input type="number" step="0.1" min="-180" max="180" name="quad_tl_pan" id="quad_tl_pan" value="{{ settings.quad_tl_pan }}" required>
+                        </label>
+                        <label>俯仰角度 tilt (°)
+                            <input type="number" step="0.1" min="-180" max="180" name="quad_tl_tilt" id="quad_tl_tilt" value="{{ settings.quad_tl_tilt }}" required>
+                        </label>
+                    </div>
+                </div>
+                <div class="corner-box">
+                    <h3><span>右上角（对应格 3）</span><span class="badge">TR</span></h3>
+                    <div class="corner-pair">
+                        <label>水平角度 pan (°)
+                            <input type="number" step="0.1" min="-180" max="180" name="quad_tr_pan" id="quad_tr_pan" value="{{ settings.quad_tr_pan }}" required>
+                        </label>
+                        <label>俯仰角度 tilt (°)
+                            <input type="number" step="0.1" min="-180" max="180" name="quad_tr_tilt" id="quad_tr_tilt" value="{{ settings.quad_tr_tilt }}" required>
+                        </label>
+                    </div>
+                </div>
+                <div class="corner-box">
+                    <h3><span>左下角（对应格 7）</span><span class="badge">BL</span></h3>
+                    <div class="corner-pair">
+                        <label>水平角度 pan (°)
+                            <input type="number" step="0.1" min="-180" max="180" name="quad_bl_pan" id="quad_bl_pan" value="{{ settings.quad_bl_pan }}" required>
+                        </label>
+                        <label>俯仰角度 tilt (°)
+                            <input type="number" step="0.1" min="-180" max="180" name="quad_bl_tilt" id="quad_bl_tilt" value="{{ settings.quad_bl_tilt }}" required>
+                        </label>
+                    </div>
+                </div>
+                <div class="corner-box">
+                    <h3><span>右下角（对应格 9）</span><span class="badge">BR</span></h3>
+                    <div class="corner-pair">
+                        <label>水平角度 pan (°)
+                            <input type="number" step="0.1" min="-180" max="180" name="quad_br_pan" id="quad_br_pan" value="{{ settings.quad_br_pan }}" required>
+                        </label>
+                        <label>俯仰角度 tilt (°)
+                            <input type="number" step="0.1" min="-180" max="180" name="quad_br_tilt" id="quad_br_tilt" value="{{ settings.quad_br_tilt }}" required>
+                        </label>
+                    </div>
+                </div>
+            </div>
+
+            <div class="demo-row">
+                <label>人脸等待时长（秒，默认 5 秒）
+                    <input type="number" step="0.5" min="0" max="30" name="face_sim_wait_seconds" id="face_sim_wait_seconds" value="{{ settings.face_sim_wait_seconds }}" required>
+                </label>
+                <label>模拟人脸匹配账号
+                    <select name="demo_face_user_id" id="demo_face_user_id">
+                        <option value="">自动选择（默认借用账号 / 已录人脸账号）</option>
+                        {% for user in demo_users %}
+                            <option value="{{ user.id }}" {% if demo_face_user_id == (user.id|string) %}selected{% endif %}>{{ user.username }}（{{ user.email }}）</option>
+                        {% endfor %}
+                    </select>
+                </label>
+            </div>
+
+            <details class="quad-advanced">
+                <summary>高级：自定义 9 格 AprilTag ID（默认 1,2,3,4,5,6,7,8,9）</summary>
+                <label>按 1 2 3 / 4 5 6 / 7 8 9 顺序填写 9 个整数（逗号分隔）
+                    <input type="text" name="quad_tag_ids" id="quad_tag_ids" value="{{ tag_ids_text }}" placeholder="1,2,3,4,5,6,7,8,9">
+                </label>
+            </details>
+
+            <div class="actions">
+                <button class="button primary" type="submit">保存四点坐标与演示参数</button>
+            </div>
+        </form>
+
+        <h2 style="margin-top:26px;">9 个 AprilTag 实时分布（1 2 3 / 4 5 6 / 7 8 9）</h2>
+        <div class="quad-svg-wrap">
+            <svg class="quad-svg" id="quad-svg" viewBox="0 0 360 220" aria-label="四边形九点分布示意图"></svg>
+        </div>
+        <div class="quad-grid-3x3" id="quad-grid">
+            {% for cell in quad_config.grid %}
+            <div class="quad-cell" data-slot="{{ cell.slot }}">
+                <div class="quad-cell-top">
+                    <span>格 {{ cell.slot }}</span>
+                    <span class="quad-cell-tag">Tag {{ cell.tag_id }}</span>
+                </div>
+                <div class="quad-cell-coords">pan {{ "%.2f"|format(cell.pan) }}° · tilt {{ "%.2f"|format(cell.tilt) }}°</div>
+                <button class="button small" type="button" data-test-point data-tag-id="{{ cell.tag_id }}" data-pan="{{ cell.pan }}" data-tilt="{{ cell.tilt }}">测试指向</button>
+            </div>
+            {% endfor %}
+        </div>
+    </section>
+
+    <aside class="panel">
+        <h2>现场云台点动采点工具</h2>
+        <p class="meta">用下面按钮移动云台并打开激光，瞄准实际 1 / 3 / 7 / 9 号标签后，点击对应“填入”按钮即可自动填表。</p>
+
+        <div class="cal-position-bar">
+            <span>当前软件跟踪位置</span>
+            <span id="cal-pos-readout">pan {{ "%.2f"|format(position.pan) }}° · tilt {{ "%.2f"|format(position.tilt) }}°</span>
+        </div>
+
+        <div class="demo-row" style="margin-top:0;">
+            <label>点动步长 (°)
+                <select id="cal-step">
+                    <option value="1">1°（微调）</option>
+                    <option value="5" selected>5°（常用）</option>
+                    <option value="10">10°（大步）</option>
+                    <option value="15">15°</option>
+                </select>
+            </label>
+            <label>测试激光指示
+                <select id="cal-laser-mode">
+                    <option value="on" selected>点动时保持开激光</option>
+                    <option value="off">点动时关闭激光</option>
+                </select>
+            </label>
+        </div>
+
+        <div class="cal-jog-grid">
+            <span></span>
+            <button class="button" type="button" data-jog-pan="0" data-jog-tilt="-1">↑ 上仰</button>
+            <span></span>
+            <button class="button" type="button" data-jog-pan="-1" data-jog-tilt="0">← 左转</button>
+            <button class="button primary" type="button" id="cal-toggle-laser">开关激光</button>
+            <button class="button" type="button" data-jog-pan="1" data-jog-tilt="0">右转 →</button>
+            <span></span>
+            <button class="button" type="button" data-jog-pan="0" data-jog-tilt="1">↓ 下俯</button>
+            <span></span>
+        </div>
+
+        <div class="cal-fill-grid">
+            <button class="button small" type="button" data-fill-corner="tl">填入左上 (1)</button>
+            <button class="button small" type="button" data-fill-corner="tr">填入右上 (3)</button>
+            <button class="button small" type="button" data-fill-corner="bl">填入左下 (7)</button>
+            <button class="button small" type="button" data-fill-corner="br">填入右下 (9)</button>
+        </div>
+
+        <div class="cal-actions">
+            <button class="button" type="button" id="cal-home-btn">回到原点 (0,0)</button>
+            <button class="button" type="button" id="cal-zero-btn">将当前位置设为原点</button>
+            <button class="button primary" type="button" id="cal-test-face-btn">测试人脸转向（等 5 秒转回）</button>
+        </div>
+
+        <div class="cal-status" id="cal-status" aria-live="polite">等待操作…</div>
+
+        {% if cabinets %}
+        <div class="cabinet-ref">
+            <strong>当前柜号参考：</strong>
+            {% for cabinet in cabinets %}
+                {{ cabinet.cabinet_number }}号柜（{{ cabinet.equipment_name }}）{% if not loop.last %}、{% endif %}
+            {% endfor %}
+        </div>
+        {% endif %}
+    </aside>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+(() => {
+    const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || "";
+    const statusBox = document.getElementById("cal-status");
+    const posReadout = document.getElementById("cal-pos-readout");
+    const gridContainer = document.getElementById("quad-grid");
+    const svgEl = document.getElementById("quad-svg");
+    let currentPos = { pan: {{ position.pan|tojson }}, tilt: {{ position.tilt|tojson }} };
+    let laserToggleState = true;
+
+    const cornerIds = {
+        tl: ["quad_tl_pan", "quad_tl_tilt"],
+        tr: ["quad_tr_pan", "quad_tr_tilt"],
+        bl: ["quad_bl_pan", "quad_bl_tilt"],
+        br: ["quad_br_pan", "quad_br_tilt"],
+    };
+
+    function setStatus(message, kind = "") {
+        statusBox.textContent = message;
+        statusBox.className = "cal-status" + (kind ? " " + kind : "");
+    }
+
+    function updatePosition(pos) {
+        if (!pos) return;
+        currentPos = { pan: Number(pos.pan) || 0, tilt: Number(pos.tilt) || 0 };
+        posReadout.textContent = `pan ${currentPos.pan.toFixed(2)}° · tilt ${currentPos.tilt.toFixed(2)}°`;
+    }
+
+    function parseTagIds() {
+        const raw = (document.getElementById("quad_tag_ids")?.value || "").trim();
+        if (!raw) return [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        const parts = raw.split(/[\s,，;；]+/).filter(Boolean).map(Number);
+        if (parts.length === 9 && parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 586)) {
+            return parts;
+        }
+        return [1, 2, 3, 4, 5, 6, 7, 8, 9];
+    }
+
+    function readCorners() {
+        const result = {};
+        for (const [key, [panId, tiltId]] of Object.entries(cornerIds)) {
+            result[key] = [
+                Number(document.getElementById(panId).value) || 0,
+                Number(document.getElementById(tiltId).value) || 0,
+            ];
+        }
+        return result;
+    }
+
+    function computeGrid() {
+        const c = readCorners();
+        const tagIds = parseTagIds();
+        const items = [];
+        for (let idx = 0; idx < 9; idx++) {
+            const row = Math.floor(idx / 3);
+            const col = idx % 3;
+            const u = col / 2;
+            const v = row / 2;
+            const wTL = (1 - u) * (1 - v);
+            const wTR = u * (1 - v);
+            const wBL = (1 - u) * v;
+            const wBR = u * v;
+            const pan = wTL * c.tl[0] + wTR * c.tr[0] + wBL * c.bl[0] + wBR * c.br[0];
+            const tilt = wTL * c.tl[1] + wTR * c.tr[1] + wBL * c.bl[1] + wBR * c.br[1];
+            items.push({ slot: idx + 1, row, col, tag_id: tagIds[idx], pan, tilt });
+        }
+        return { corners: c, items };
+    }
+
+    function renderPreview() {
+        const { corners, items } = computeGrid();
+        gridContainer.innerHTML = "";
+        for (const cell of items) {
+            const card = document.createElement("div");
+            card.className = "quad-cell";
+            card.dataset.slot = String(cell.slot);
+            card.innerHTML = `
+                <div class="quad-cell-top">
+                    <span>格 ${cell.slot}</span>
+                    <span class="quad-cell-tag">Tag ${cell.tag_id}</span>
+                </div>
+                <div class="quad-cell-coords">pan ${cell.pan.toFixed(2)}° · tilt ${cell.tilt.toFixed(2)}°</div>
+                <button class="button small" type="button" data-test-point data-tag-id="${cell.tag_id}" data-pan="${cell.pan.toFixed(3)}" data-tilt="${cell.tilt.toFixed(3)}">测试指向</button>
+            `;
+            gridContainer.appendChild(card);
+        }
+
+        const allPts = [corners.tl, corners.tr, corners.br, corners.bl];
+        const pans = allPts.map((p) => p[0]);
+        const tilts = allPts.map((p) => p[1]);
+        const minPan = Math.min(...pans), maxPan = Math.max(...pans);
+        const minTilt = Math.min(...tilts), maxTilt = Math.max(...tilts);
+        const spanPan = Math.max(maxPan - minPan, 1);
+        const spanTilt = Math.max(maxTilt - minTilt, 1);
+        const proj = ([pan, tilt]) => [
+            40 + ((pan - minPan) / spanPan) * 280,
+            30 + ((tilt - minTilt) / spanTilt) * 160,
+        ];
+        const polyPts = [corners.tl, corners.tr, corners.br, corners.bl]
+            .map(proj)
+            .map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`)
+            .join(" ");
+
+        let svgContent = `<polygon points="${polyPts}" fill="#eee8f9" stroke="#7c61b5" stroke-width="2" />`;
+        for (const cell of items) {
+            const [cx, cy] = proj([cell.pan, cell.tilt]);
+            svgContent += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="11" fill="#393249" />`;
+            svgContent += `<text x="${cx.toFixed(1)}" y="${(cy + 4).toFixed(1)}" text-anchor="middle" fill="#fff" font-size="11" font-weight="700">${cell.tag_id}</text>`;
+        }
+        svgEl.innerHTML = svgContent;
+    }
+
+    async function postJson(url, body) {
+        const res = await fetch(url, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {
+                "Content-Type": "application/json",
+                "X-CSRF-Token": csrfToken,
+            },
+            body: JSON.stringify(body || {}),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (data.position) updatePosition(data.position);
+        if (!res.ok || !data.success) {
+            throw new Error(data.message || `请求失败（HTTP ${res.status}）`);
+        }
+        return data;
+    }
+
+    for (const [panId, tiltId] of Object.values(cornerIds)) {
+        document.getElementById(panId).addEventListener("input", renderPreview);
+        document.getElementById(tiltId).addEventListener("input", renderPreview);
+    }
+    document.getElementById("quad_tag_ids")?.addEventListener("input", renderPreview);
+
+    gridContainer.addEventListener("click", async (event) => {
+        const btn = event.target.closest("[data-test-point]");
+        if (!btn) return;
+        const tagId = Number(btn.dataset.tagId);
+        const pan = Number(btn.dataset.pan);
+        const tilt = Number(btn.dataset.tilt);
+        setStatus(`正在测试指向 Tag ${tagId}（pan=${pan.toFixed(2)}°, tilt=${tilt.toFixed(2)}°）…`);
+        try {
+            const data = await postJson("{{ url_for('parts.quad_test_point_api') }}", {
+                tag_id: tagId,
+                pan,
+                tilt,
+            });
+            setStatus(data.message || "指向测试完成", "ok");
+        } catch (err) {
+            setStatus(err.message, "error");
+        }
+    });
+
+    document.querySelectorAll("[data-jog-pan]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+            const step = Number(document.getElementById("cal-step").value) || 5;
+            const deltaPan = Number(btn.dataset.jogPan) * step;
+            const deltaTilt = Number(btn.dataset.jogTilt) * step;
+            const laserOn = document.getElementById("cal-laser-mode").value === "on";
+            setStatus(`云台点动中（Δpan=${deltaPan}°, Δtilt=${deltaTilt}°）…`);
+            try {
+                await postJson("{{ url_for('parts.quad_jog_api') }}", {
+                    delta_pan: deltaPan,
+                    delta_tilt: deltaTilt,
+                    laser_on: laserOn,
+                });
+                setStatus("云台已移动，如已瞄准角点可点击下方“填入”按钮", "ok");
+            } catch (err) {
+                setStatus(err.message, "error");
+            }
+        });
+    });
+
+    document.getElementById("cal-toggle-laser").addEventListener("click", async () => {
+        const target = laserToggleState;
+        laserToggleState = !laserToggleState;
+        try {
+            await postJson("{{ url_for('parts.quad_jog_api') }}", {
+                delta_pan: 0,
+                delta_tilt: 0,
+                laser_on: target,
+            });
+            setStatus(target ? "激光已开启" : "激光已关闭", "ok");
+        } catch (err) {
+            setStatus(err.message, "error");
+        }
+    });
+
+    document.querySelectorAll("[data-fill-corner]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+            const key = btn.dataset.fillCorner;
+            const [panId, tiltId] = cornerIds[key];
+            document.getElementById(panId).value = currentPos.pan.toFixed(2);
+            document.getElementById(tiltId).value = currentPos.tilt.toFixed(2);
+            renderPreview();
+            setStatus(`已将当前坐标 (${currentPos.pan.toFixed(2)}°, ${currentPos.tilt.toFixed(2)}°) 填入 ${key.toUpperCase()}，别忘了点击保存`, "ok");
+        });
+    });
+
+    document.getElementById("cal-home-btn").addEventListener("click", async () => {
+        setStatus("云台正在回到原点 (0°, 0°)…");
+        try {
+            const data = await postJson("{{ url_for('parts.quad_home_api') }}", {});
+            setStatus(data.message, "ok");
+        } catch (err) {
+            setStatus(err.message, "error");
+        }
+    });
+
+    document.getElementById("cal-zero-btn").addEventListener("click", async () => {
+        try {
+            const data = await postJson("{{ url_for('parts.quad_zero_api') }}", {});
+            setStatus(data.message, "ok");
+        } catch (err) {
+            setStatus(err.message, "error");
+        }
+    });
+
+    document.getElementById("cal-test-face-btn").addEventListener("click", async () => {
+        const waitSeconds = Number(document.getElementById("face_sim_wait_seconds").value) || 5;
+        setStatus(`正在执行人脸转向演示（等待 ${waitSeconds} 秒后自动转回）…`);
+        try {
+            const data = await postJson("{{ url_for('parts.quad_test_face_api') }}", {
+                wait_seconds: waitSeconds,
+            });
+            setStatus(data.message, "ok");
+        } catch (err) {
+            setStatus(err.message, "error");
+        }
+    });
+
+    renderPreview();
+})();
+</script>
+{% endblock %}

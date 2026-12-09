@@ -15,6 +15,7 @@ from contextlib import contextmanager
 
 
 logger = logging.getLogger(__name__)
+NO_CAMERA_SIMULATED_IMAGE = "__NO_CAMERA_SIMULATED_FACE__"
 
 
 class HardwareUnavailable(RuntimeError):
@@ -52,6 +53,8 @@ class HardwareService:
         self._face_error = None
         self._pan_tilt = None
         self._pan_tilt_error = None
+        self._current_pan = 0.0
+        self._current_tilt = 0.0
 
     @staticmethod
     def _check_operation(deadline, cancel_event):
@@ -60,8 +63,20 @@ class HardwareService:
         if cancel_event is not None and cancel_event.is_set():
             raise _OperationInterrupted("cancelled")
 
+    def _wait_interruptible(self, seconds, deadline, cancellation):
+        wait_for = max(0.0, float(seconds))
+        if not math.isfinite(wait_for):
+            raise ValueError("等待时长必须是有限数值")
+        target = min(deadline, time.monotonic() + wait_for)
+        while True:
+            self._check_operation(deadline, cancellation)
+            remaining = target - time.monotonic()
+            if remaining <= 0:
+                return
+            cancellation.stopped.wait(min(0.05, remaining))
+
     @contextmanager
-    def _guarded_operation(self, deadline, cancel_event):
+    def _guarded_operation(self, deadline, cancel_event, *, turn_off_led_on_exit=True):
         """Bound queue waits and stop hardware even if a driver blocks.
 
         The worker keeps the operation lock until its actual cleanup completes.
@@ -99,7 +114,7 @@ class HardwareService:
             if installed:
                 with self._command_lock:
                     if self._active_cancel is cancellation:
-                        self._stop_hardware()
+                        self._stop_hardware(turn_off_led=turn_off_led_on_exit)
                         self._active_cancel = None
             if monitor is not None and monitor.ident is not None:
                 monitor.join(timeout=0.2)
@@ -187,6 +202,27 @@ class HardwareService:
 
         face_ready = face_configured and aip_installed
         camera_ready = camera_installed and pillow_installed
+        no_camera_mode = bool(config and config.get("PARTS_NO_CAMERA_MODE"))
+        if no_camera_mode:
+            return {
+                "available": True,
+                "no_camera_mode": True,
+                "face": {
+                    "available": True,
+                    "configured": face_configured,
+                    "sdk_installed": aip_installed,
+                    "message": "就绪（无摄像头演示模式）",
+                },
+                "camera": {
+                    "available": True,
+                    "message": "就绪（无摄像头演示模式，免拍照）",
+                },
+                "pan_tilt": {
+                    "available": pan_tilt_installed,
+                    "message": self._pan_tilt_error
+                    or ("就绪" if pan_tilt_installed else "未安装树莓派云台库"),
+                },
+            }
         return {
             "available": face_ready and camera_ready,
             "face": {
@@ -296,7 +332,16 @@ class HardwareService:
                 self._release_camera(camera)
 
     def capture_face_at_position(
-        self, pan, tilt, on_stage=None, *, timeout=30.0, deadline=None, cancel_event=None
+        self,
+        pan,
+        tilt,
+        on_stage=None,
+        *,
+        timeout=30.0,
+        deadline=None,
+        cancel_event=None,
+        simulate_camera=False,
+        face_wait_seconds=5.0,
     ):
         """Capture and return to the original position within a finite budget.
 
@@ -314,18 +359,28 @@ class HardwareService:
             deadline = float(deadline)
             if not math.isfinite(deadline):
                 raise ValueError("deadline must be finite")
+        wait_seconds = max(0.0, float(face_wait_seconds))
+        if not math.isfinite(wait_seconds):
+            raise ValueError("face_wait_seconds must be finite")
         try:
             with self._guarded_operation(deadline, cancel_event) as cancellation:
                 moved = False
                 try:
                     self._emit_stage(on_stage, "face_position")
                     self._check_operation(deadline, cancellation)
-                    self.move_to_face(pan, tilt)
+                    if simulate_camera:
+                        self.move_to_face(pan, tilt, deadline=deadline, cancel_event=cancellation)
+                    else:
+                        self.move_to_face(pan, tilt)
                     moved = True
                     self._check_operation(deadline, cancellation)
                     self._emit_stage(on_stage, "capture")
                     self._check_operation(deadline, cancellation)
-                    image = self.capture_face()
+                    if simulate_camera:
+                        self._wait_interruptible(wait_seconds, deadline, cancellation)
+                        image = NO_CAMERA_SIMULATED_IMAGE
+                    else:
+                        image = self.capture_face()
                     self._check_operation(deadline, cancellation)
                 finally:
                     if moved:
@@ -334,7 +389,16 @@ class HardwareService:
                         self._emit_stage(on_stage, "return_position")
                         self._check_operation(deadline, cancellation)
                         try:
-                            self.move_to_face(pan, tilt, reverse=True)
+                            if simulate_camera:
+                                self.move_to_face(
+                                    pan,
+                                    tilt,
+                                    reverse=True,
+                                    deadline=deadline,
+                                    cancel_event=cancellation,
+                                )
+                            else:
+                                self.move_to_face(pan, tilt, reverse=True)
                         except _OperationInterrupted:
                             raise
                         except Exception:
@@ -376,6 +440,8 @@ class HardwareService:
         interval=2.0,
         warmup=0.5,
         on_stage=None,
+        simulate_camera=False,
+        face_wait_seconds=5.0,
     ):
         """Turn to the face position and keep sampling until a face matches.
 
@@ -399,6 +465,34 @@ class HardwareService:
                     self._emit_stage(on_stage, "face_position")
                     self.move_to_face(pan, tilt, deadline=deadline, cancel_event=cancellation)
                     moved = True
+                    if simulate_camera:
+                        self._check_operation(deadline, cancellation)
+                        attempts = 1
+                        self._emit_stage(on_stage, "face_verify", "第 1 次")
+                        self._wait_interruptible(
+                            max(0.0, float(face_wait_seconds)), deadline, cancellation
+                        )
+                        self._check_operation(deadline, cancellation)
+                        try:
+                            matched, message = evaluator(NO_CAMERA_SIMULATED_IMAGE)
+                        except HardwareUnavailable:
+                            raise
+                        except Exception as exc:
+                            matched, message = None, f"人脸识别调用失败：{exc}"
+                        self._check_operation(deadline, cancellation)
+                        if matched:
+                            return {
+                                "status": "matched",
+                                "matched": matched,
+                                "attempts": attempts,
+                                "message": "",
+                            }
+                        return {
+                            "status": "failed",
+                            "attempts": attempts,
+                            "message": message or "模拟人脸匹配失败",
+                        }
+
                     from picamera2 import Picamera2
 
                     self._check_operation(deadline, cancellation)
@@ -495,6 +589,7 @@ class HardwareService:
         cancel_event=None,
         on_stage=None,
         lost_timeout=8.0,
+        target_angles=None,
     ):
         """Point within one budget covering queue, setup, alignment and hold.
 
@@ -505,6 +600,12 @@ class HardwareService:
         timeout, delay = float(timeout), max(0.0, float(delay))
         if not math.isfinite(timeout) or not math.isfinite(delay):
             raise ValueError("timeout and delay must be finite")
+        if target_angles is not None:
+            target_pan, target_tilt = float(target_angles[0]), float(target_angles[1])
+            if not (math.isfinite(target_pan) and math.isfinite(target_tilt)):
+                raise ValueError("target_angles must be finite")
+        else:
+            target_pan = target_tilt = None
         deadline = time.monotonic() + max(0.0, timeout)
         camera = None
         result = None
@@ -513,47 +614,93 @@ class HardwareService:
             with self._guarded_operation(deadline, cancel_event) as cancellation:
                 try:
                     pan_tilt = self._get_pan_tilt()
-                    import apriltag
-                    from picamera2 import Picamera2
-                    from tag_align import align_to_tag
-
-                    self._check_operation(deadline, cancellation)
-                    camera = Picamera2()
-                    detector = apriltag.apriltag("tag36h11", threads=4)
-                    self._check_operation(deadline, cancellation)
-                    camera.configure(
-                        camera.create_preview_configuration(main={"size": (1920, 1080)})
-                    )
-                    self._check_operation(deadline, cancellation)
-                    camera.start()
-                    with self._command_lock:
+                    if target_angles is not None:
+                        started = time.monotonic()
                         self._check_operation(deadline, cancellation)
-                        try:
-                            pan_tilt["turn_led"](True)
-                        except Exception:
-                            logger.warning("云台指示灯不可用，继续执行定位", exc_info=True)
-
-                    result = align_to_tag(
-                        int(tag_id), camera, detector,
-                        deadline=deadline,
-                        cancel_event=cancellation,
-                        lost_timeout=lost_timeout,
-                        on_stage=lambda stage: self._emit_stage(on_stage, stage),
-                        motors=(pan_tilt["x_motor"], pan_tilt["y_motor"]),
-                        command_lock=self._command_lock,
-                    )
-                    self._check_operation(deadline, cancellation)
-                    if result.get("status") == "aligned":
-                        self._emit_stage(on_stage, "hold")
-                        hold_until = time.monotonic() + delay
-                        while time.monotonic() < hold_until:
+                        self._emit_stage(on_stage, "tag_search")
+                        self._emit_stage(on_stage, "align")
+                        with self._command_lock:
                             self._check_operation(deadline, cancellation)
-                            cancellation.stopped.wait(min(
-                                0.05, max(0, hold_until - time.monotonic()),
-                                max(0, deadline - time.monotonic()),
-                            ))
+                            try:
+                                pan_tilt["turn_led"](True)
+                            except Exception:
+                                logger.warning("云台指示灯不可用，继续执行定位", exc_info=True)
+                        self.move_to_angles(
+                            target_pan, target_tilt, deadline=deadline, cancel_event=cancellation
+                        )
                         self._check_operation(deadline, cancellation)
-                    result["tag_id"] = int(tag_id)
+                        self._emit_stage(on_stage, "hold")
+                        self._wait_interruptible(delay, deadline, cancellation)
+                        self._check_operation(deadline, cancellation)
+                        with self._command_lock:
+                            self._check_operation(deadline, cancellation)
+                            try:
+                                pan_tilt["turn_led"](False)
+                            except Exception:
+                                logger.warning("关闭云台指示灯失败，继续回原点", exc_info=True)
+                        self._emit_stage(on_stage, "return_position")
+                        self.move_to_angles(
+                            0.0, 0.0, deadline=deadline, cancel_event=cancellation
+                        )
+                        self._check_operation(deadline, cancellation)
+                        result = {
+                            "status": "aligned",
+                            "message": (
+                                f"已按四点坐标对准标签 {int(tag_id)}"
+                                f"（pan={target_pan:.2f}°, tilt={target_tilt:.2f}°）"
+                            ),
+                            "tag_id": int(tag_id),
+                            "yaw": round(target_pan, 2),
+                            "pitch": round(target_tilt, 2),
+                            "pan": round(target_pan, 2),
+                            "tilt": round(target_tilt, 2),
+                            "distance_m": 0.0,
+                            "iterations": 1,
+                            "elapsed": round(time.monotonic() - started, 3),
+                            "mode": "quad_coordinates",
+                        }
+                    else:
+                        import apriltag
+                        from picamera2 import Picamera2
+                        from tag_align import align_to_tag
+
+                        self._check_operation(deadline, cancellation)
+                        camera = Picamera2()
+                        detector = apriltag.apriltag("tag36h11", threads=4)
+                        self._check_operation(deadline, cancellation)
+                        camera.configure(
+                            camera.create_preview_configuration(main={"size": (1920, 1080)})
+                        )
+                        self._check_operation(deadline, cancellation)
+                        camera.start()
+                        with self._command_lock:
+                            self._check_operation(deadline, cancellation)
+                            try:
+                                pan_tilt["turn_led"](True)
+                            except Exception:
+                                logger.warning("云台指示灯不可用，继续执行定位", exc_info=True)
+
+                        result = align_to_tag(
+                            int(tag_id), camera, detector,
+                            deadline=deadline,
+                            cancel_event=cancellation,
+                            lost_timeout=lost_timeout,
+                            on_stage=lambda stage: self._emit_stage(on_stage, stage),
+                            motors=(pan_tilt["x_motor"], pan_tilt["y_motor"]),
+                            command_lock=self._command_lock,
+                        )
+                        self._check_operation(deadline, cancellation)
+                        if result.get("status") == "aligned":
+                            self._emit_stage(on_stage, "hold")
+                            hold_until = time.monotonic() + delay
+                            while time.monotonic() < hold_until:
+                                self._check_operation(deadline, cancellation)
+                                cancellation.stopped.wait(min(
+                                    0.05, max(0, hold_until - time.monotonic()),
+                                    max(0, deadline - time.monotonic()),
+                                ))
+                            self._check_operation(deadline, cancellation)
+                        result["tag_id"] = int(tag_id)
                 finally:
                     # Stop before potentially blocking camera cleanup. A failed
                     # stop must never be reported as successful alignment.
@@ -586,9 +733,9 @@ class HardwareService:
         with self._command_lock:
             if self._active_cancel is not None:
                 self._active_cancel.stopped.set()
-            return self._stop_hardware()
+            return self._stop_hardware(turn_off_led=True)
 
-    def _stop_hardware(self):
+    def _stop_hardware(self, *, turn_off_led=True):
         """Stop without cancelling a successfully completed operation."""
         with self._command_lock:
             try:
@@ -607,12 +754,26 @@ class HardwareService:
                 except Exception:
                     stopped = False
                     logger.warning("紧急停止电机失败: %s", name, exc_info=True)
-            try:
-                pan_tilt["turn_led"](False)
-            except Exception:
-                stopped = False
-                logger.warning("紧急停止时关闭指示灯失败", exc_info=True)
+            if turn_off_led:
+                try:
+                    pan_tilt["turn_led"](False)
+                except Exception:
+                    stopped = False
+                    logger.warning("紧急停止时关闭指示灯失败", exc_info=True)
             return stopped
+
+    def get_position(self):
+        with self._command_lock:
+            return {
+                "pan": round(self._current_pan, 3),
+                "tilt": round(self._current_tilt, 3),
+            }
+
+    def reset_origin(self):
+        with self._command_lock:
+            self._current_pan = 0.0
+            self._current_tilt = 0.0
+            return self.get_position()
 
     def move_to_face(self, pan, tilt, reverse=False, *, deadline=float("inf"), cancel_event=None):
         with self._operation_lock:
@@ -632,6 +793,11 @@ class HardwareService:
                             self._check_operation(deadline, cancellation)
                             step = min(9.0, remaining)
                             pan_tilt[name].turnAngle(step, direction)
+                            delta = -step if direction == 1 else step
+                            if name == "x_motor":
+                                self._current_pan += delta
+                            else:
+                                self._current_tilt += delta
                         remaining -= step
             finally:
                 # Do not latch cancellation on normal moves: capture may follow.
@@ -641,6 +807,79 @@ class HardwareService:
                             pan_tilt[name].setSpeed(0)
                         except Exception:
                             logger.warning("云台转动后停止失败: %s", name, exc_info=True)
+
+    def move_to_angles(self, target_pan, target_tilt, *, deadline=float("inf"), cancel_event=None):
+        with self._operation_lock:
+            target_pan, target_tilt = float(target_pan), float(target_tilt)
+            if not (math.isfinite(target_pan) and math.isfinite(target_tilt)):
+                raise ValueError("目标角度必须为有限数值")
+            with self._command_lock:
+                delta_pan = target_pan - self._current_pan
+                delta_tilt = target_tilt - self._current_tilt
+            self.move_to_face(
+                delta_pan,
+                delta_tilt,
+                reverse=False,
+                deadline=deadline,
+                cancel_event=cancel_event,
+            )
+
+    def jog_angles(self, delta_pan, delta_tilt, *, laser_on=None, timeout=15.0):
+        delta_pan, delta_tilt = float(delta_pan), float(delta_tilt)
+        timeout = float(timeout)
+        if not (
+            math.isfinite(delta_pan)
+            and math.isfinite(delta_tilt)
+            and math.isfinite(timeout)
+        ):
+            raise ValueError("点动角度和超时必须是有限数值")
+        if not (-90.0 <= delta_pan <= 90.0 and -90.0 <= delta_tilt <= 90.0):
+            raise ValueError("单次点动角度必须在 -90 到 90 度之间")
+        deadline = time.monotonic() + max(0.0, timeout)
+        try:
+            with self._guarded_operation(
+                deadline, None, turn_off_led_on_exit=(laser_on is not True)
+            ) as cancellation:
+                pan_tilt = self._get_pan_tilt()
+                if laser_on is not None:
+                    with self._command_lock:
+                        self._check_operation(deadline, cancellation)
+                        try:
+                            pan_tilt["turn_led"](bool(laser_on))
+                        except Exception:
+                            logger.warning("切换云台指示灯失败", exc_info=True)
+                if delta_pan != 0.0 or delta_tilt != 0.0:
+                    self.move_to_face(
+                        delta_pan,
+                        delta_tilt,
+                        reverse=False,
+                        deadline=deadline,
+                        cancel_event=cancellation,
+                    )
+                return self.get_position()
+        except _OperationInterrupted as exc:
+            message = "云台点动超时" if exc.status == "timeout" else "云台点动已取消"
+            raise HardwareUnavailable(message) from exc
+
+    def return_home(self, *, timeout=20.0):
+        timeout = float(timeout)
+        if not math.isfinite(timeout):
+            raise ValueError("timeout must be finite")
+        deadline = time.monotonic() + max(0.0, timeout)
+        try:
+            with self._guarded_operation(deadline, None, turn_off_led_on_exit=True) as cancellation:
+                pan_tilt = self._get_pan_tilt()
+                with self._command_lock:
+                    self._check_operation(deadline, cancellation)
+                    try:
+                        pan_tilt["turn_led"](False)
+                    except Exception:
+                        logger.warning("回原点关闭指示灯失败", exc_info=True)
+                self.move_to_angles(0.0, 0.0, deadline=deadline, cancel_event=cancellation)
+                return self.get_position()
+        except _OperationInterrupted as exc:
+            message = "云台回原点超时" if exc.status == "timeout" else "云台回原点已取消"
+            raise HardwareUnavailable(message) from exc
 
 
 hardware = HardwareService()

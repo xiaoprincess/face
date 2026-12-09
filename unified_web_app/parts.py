@@ -2,6 +2,7 @@ import base64
 import binascii
 import json
 import logging
+import math
 import re
 import secrets
 import threading
@@ -34,8 +35,17 @@ from auth import _disconnect_user_sockets
 from community_models import Announcement, BlogPost, Comment, FileRecord, Message, Notification
 from core_models import User
 from extensions import db, utc_now
-from hardware import HardwareUnavailable, hardware
+from hardware import HardwareUnavailable, NO_CAMERA_SIMULATED_IMAGE, hardware
 from parts_models import Cabinet, CabinetComponent, InventoryMovement, PartApplication, SystemSetting
+from quad_pointing import (
+    DEFAULT_QUAD_TAG_IDS,
+    QUAD_CONFIGURED_KEY,
+    QUAD_CORNER_KEYS,
+    QUAD_TAG_IDS_KEY,
+    load_quad_config,
+    parse_tag_id_grid,
+    resolve_tag_angles,
+)
 
 
 parts_bp = Blueprint("parts", __name__, url_prefix="/parts")
@@ -87,6 +97,8 @@ SETTING_RULES = {
     "face_pan_angle": (-180.0, 180.0, 0.0),
     "face_tilt_angle": (-180.0, 180.0, 0.0),
     "face_threshold": (0.0, 100.0, 70.0),
+    "face_sim_wait_seconds": (0.0, 30.0, 5.0),
+    **{key: (-180.0, 180.0, 0.0) for key in QUAD_CORNER_KEYS},
 }
 
 
@@ -108,6 +120,43 @@ def _setting_float(key):
     except (TypeError, ValueError):
         value = default
     return min(max(value, minimum), maximum)
+
+
+def _no_camera_mode():
+    return bool(current_app.config.get("PARTS_NO_CAMERA_MODE", False))
+
+
+def _resolve_demo_face_user():
+    selected_id = str(SystemSetting.get_value("demo_face_user_id", "") or "").strip()
+    if selected_id:
+        try:
+            user = db.session.get(User, int(selected_id))
+            if user is not None and user.is_active:
+                return user
+        except (TypeError, ValueError):
+            pass
+
+    fallback_email = str(
+        current_app.config.get("PARTS_FALLBACK_APPLICANT_EMAIL") or "xiaozhi-bot@local.test"
+    ).strip().lower()
+    if fallback_email:
+        user = User.query.filter_by(email=fallback_email, is_active=True).first()
+        if user is not None:
+            return user
+
+    user = User.query.filter_by(face_registered=True, is_active=True).order_by(User.id.asc()).first()
+    if user is not None:
+        return user
+    return User.query.filter_by(is_active=True).order_by(User.id.asc()).first()
+
+
+def _resolve_quad_target_for_tag(tag_id):
+    config = load_quad_config(SystemSetting.get_value)
+    target = resolve_tag_angles(tag_id, config["corners"], tag_ids=config["tag_ids"])
+    if target is None:
+        mapped = ", ".join(str(item) for item in config["tag_ids"])
+        raise ValueError(f"标签 {tag_id} 不在当前九宫格映射范围内（当前映射：{mapped}）")
+    return target
 
 
 def _group_id():
@@ -764,7 +813,7 @@ def settings():
                 if key not in request.form:
                     continue
                 value = float(request.form[key])
-                if not minimum <= value <= maximum:
+                if not math.isfinite(value) or not minimum <= value <= maximum:
                     raise ValueError(f"{key} 必须在 {minimum} 到 {maximum} 之间")
                 SystemSetting.set_value(key, value)
             group_id = request.form.get("face_group_id", "").strip()
@@ -781,6 +830,203 @@ def settings():
         settings={key: _setting_float(key) for key in SETTING_RULES},
         face_group_id=_group_id(),
         hardware_status=hardware.status(current_app.config),
+    )
+
+
+@parts_bp.route("/admin/quad", methods=["GET", "POST"])
+@admin_required
+def quad_calibration():
+    if request.method == "POST":
+        try:
+            for key in QUAD_CORNER_KEYS:
+                minimum, maximum, _default = SETTING_RULES[key]
+                value = float(request.form.get(key, ""))
+                if not math.isfinite(value) or not minimum <= value <= maximum:
+                    raise ValueError(f"{key} 必须在 {minimum} 到 {maximum} 度之间")
+                SystemSetting.set_value(key, value)
+
+            wait_min, wait_max, _wait_default = SETTING_RULES["face_sim_wait_seconds"]
+            wait_seconds = float(
+                request.form.get("face_sim_wait_seconds", _wait_default)
+            )
+            if not math.isfinite(wait_seconds) or not wait_min <= wait_seconds <= wait_max:
+                raise ValueError(f"人脸等待时长必须在 {wait_min} 到 {wait_max} 秒之间")
+            SystemSetting.set_value("face_sim_wait_seconds", wait_seconds)
+
+            raw_demo_user_id = str(request.form.get("demo_face_user_id", "") or "").strip()
+            if raw_demo_user_id:
+                try:
+                    demo_user = db.session.get(User, int(raw_demo_user_id))
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("模拟人脸用户编号无效") from exc
+                if demo_user is None or not demo_user.is_active:
+                    raise ValueError("所选模拟人脸用户不存在或已停用")
+                SystemSetting.set_value("demo_face_user_id", str(demo_user.id))
+            else:
+                SystemSetting.set_value("demo_face_user_id", "")
+
+            tag_ids = parse_tag_id_grid(request.form.get("quad_tag_ids"))
+            SystemSetting.set_value(
+                QUAD_TAG_IDS_KEY, ",".join(str(item) for item in tag_ids)
+            )
+            SystemSetting.set_value(QUAD_CONFIGURED_KEY, "1")
+            db.session.commit()
+            flash("四点坐标与演示参数已保存", "success")
+        except (TypeError, ValueError) as exc:
+            db.session.rollback()
+            flash(str(exc), "error")
+        return redirect(url_for("parts.quad_calibration"))
+
+    quad_config = load_quad_config(SystemSetting.get_value)
+    demo_users = User.query.filter_by(is_active=True).order_by(User.id.asc()).all()
+    cabinets = Cabinet.query.order_by(Cabinet.cabinet_number).all()
+    return render_template(
+        "parts/quad_calibration.html",
+        quad_config=quad_config,
+        settings={key: _setting_float(key) for key in SETTING_RULES},
+        demo_face_user_id=str(SystemSetting.get_value("demo_face_user_id", "") or ""),
+        tag_ids_text=",".join(str(item) for item in quad_config["tag_ids"]),
+        demo_users=demo_users,
+        cabinets=cabinets,
+        no_camera_mode=_no_camera_mode(),
+        hardware_status=hardware.status(current_app.config),
+        position=hardware.get_position(),
+    )
+
+
+@parts_bp.route("/api/admin/quad/test-point", methods=["POST"])
+@admin_required
+def quad_test_point_api():
+    data = request.get_json(silent=True) or {}
+    try:
+        raw_delay = data.get("delay")
+        delay = _setting_float("laser_delay") if raw_delay in (None, "") else float(raw_delay)
+        if not math.isfinite(delay) or not 0.0 <= delay <= 15.0:
+            raise ValueError("激光指示时长必须在 0 到 15 秒之间")
+
+        has_pan = data.get("pan") not in (None, "")
+        has_tilt = data.get("tilt") not in (None, "")
+        if has_pan or has_tilt:
+            if not (has_pan and has_tilt):
+                raise ValueError("请同时提供 pan 和 tilt 角度")
+            pan = float(data["pan"])
+            tilt = float(data["tilt"])
+            if not (math.isfinite(pan) and math.isfinite(tilt)):
+                raise ValueError("云台角度必须是有限数值")
+            if not (-180.0 <= pan <= 180.0 and -180.0 <= tilt <= 180.0):
+                raise ValueError("云台角度必须在 -180 到 180 度之间")
+            raw_tag = data.get("tag_id")
+            tag_id = _parse_tag_id(raw_tag) if raw_tag not in (None, "") else 0
+        elif data.get("tag_id") not in (None, ""):
+            tag_id = _parse_tag_id(data.get("tag_id"))
+            pan, tilt = _resolve_quad_target_for_tag(tag_id)
+        else:
+            raise ValueError("请指定 tag_id 或 pan/tilt 角度")
+
+        with device_borrow_lock:
+            result = hardware.point_to_cabinet_status(
+                tag_id,
+                delay=delay,
+                timeout=max(20.0, delay + 15.0),
+                target_angles=(pan, tilt),
+            )
+            position = hardware.get_position()
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    except HardwareUnavailable as exc:
+        return jsonify({"success": False, "message": str(exc)}), 503
+
+    ok = result.get("status") == "aligned"
+    return (
+        jsonify(
+            {
+                "success": ok,
+                "message": result.get("message") or ("已测试指向" if ok else "指向失败"),
+                "result": result,
+                "position": position,
+            }
+        ),
+        200 if ok else 503,
+    )
+
+
+@parts_bp.route("/api/admin/quad/jog", methods=["POST"])
+@admin_required
+def quad_jog_api():
+    data = request.get_json(silent=True) or {}
+    try:
+        delta_pan = float(data.get("delta_pan", 0.0) or 0.0)
+        delta_tilt = float(data.get("delta_tilt", 0.0) or 0.0)
+        laser_on = data.get("laser_on", None)
+        if laser_on is not None:
+            laser_on = bool(laser_on)
+        with device_borrow_lock:
+            position = hardware.jog_angles(delta_pan, delta_tilt, laser_on=laser_on)
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    except HardwareUnavailable as exc:
+        return jsonify({"success": False, "message": str(exc)}), 503
+    return jsonify({"success": True, "position": position, "message": "云台已移动"})
+
+
+@parts_bp.route("/api/admin/quad/home", methods=["POST"])
+@admin_required
+def quad_home_api():
+    try:
+        with device_borrow_lock:
+            position = hardware.return_home()
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    except HardwareUnavailable as exc:
+        return jsonify({"success": False, "message": str(exc)}), 503
+    return jsonify({"success": True, "position": position, "message": "云台已回到原点 (0°, 0°)"})
+
+
+@parts_bp.route("/api/admin/quad/zero", methods=["POST"])
+@admin_required
+def quad_zero_api():
+    with device_borrow_lock:
+        position = hardware.reset_origin()
+    return jsonify({"success": True, "position": position, "message": "已将当前位置设为原点 (0°, 0°)"})
+
+
+@parts_bp.route("/api/admin/quad/test-face", methods=["POST"])
+@admin_required
+def quad_test_face_api():
+    data = request.get_json(silent=True) or {}
+    try:
+        pan = _setting_float("face_pan_angle") if data.get("pan") in (None, "") else float(data["pan"])
+        tilt = _setting_float("face_tilt_angle") if data.get("tilt") in (None, "") else float(data["tilt"])
+        wait_seconds = (
+            _setting_float("face_sim_wait_seconds")
+            if data.get("wait_seconds") in (None, "")
+            else float(data["wait_seconds"])
+        )
+        if not all(math.isfinite(val) for val in (pan, tilt, wait_seconds)):
+            raise ValueError("人脸测试参数必须是有限数值")
+        if not (-180.0 <= pan <= 180.0 and -180.0 <= tilt <= 180.0):
+            raise ValueError("云台角度必须在 -180 到 180 度之间")
+        if not 0.0 <= wait_seconds <= 30.0:
+            raise ValueError("等待时长必须在 0 到 30 秒之间")
+        with device_borrow_lock:
+            hardware.capture_face_at_position(
+                pan,
+                tilt,
+                timeout=max(30.0, wait_seconds + 20.0),
+                simulate_camera=True,
+                face_wait_seconds=wait_seconds,
+            )
+            position = hardware.get_position()
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    except HardwareUnavailable as exc:
+        return jsonify({"success": False, "message": str(exc)}), 503
+    return jsonify(
+        {
+            "success": True,
+            "message": f"已完成人脸转向演示（等待 {wait_seconds:.1f} 秒后转回）",
+            "position": position,
+        }
     )
 
 
@@ -843,6 +1089,12 @@ class FaceMatch(tuple):
 def _face_result_legacy(image):
     """Baidu search exactly like web/start.py: no quality/liveness options, score >= 70."""
 
+    if _no_camera_mode() and image == NO_CAMERA_SIMULATED_IMAGE:
+        user = _resolve_demo_face_user()
+        if user is None:
+            return None, "系统中没有可用的活跃用户账号"
+        return FaceMatch(user, 98.0, str(user.id)), None
+
     try:
         result = hardware.search_face_raw(image, current_app.config, _group_id())
     except HardwareUnavailable:
@@ -870,6 +1122,12 @@ def _face_result_legacy(image):
 
 
 def _face_result(image):
+    if _no_camera_mode() and image == NO_CAMERA_SIMULATED_IMAGE:
+        user = _resolve_demo_face_user()
+        if user is None:
+            return None, "系统中没有可用的活跃用户账号"
+        return (user, 98.0), None
+
     result = hardware.search_face(image, current_app.config, _group_id())
     if result.get("error_code") != 0:
         return None, f"人脸服务返回错误: {result.get('error_msg', 'unknown')}"
@@ -1197,7 +1455,15 @@ def _run_device_borrow(component_id, quantity, request_id, source):
     pan = _setting_float("face_pan_angle")
     tilt = _setting_float("face_tilt_angle")
     try:
-        image = hardware.capture_face_at_position(pan, tilt)
+        if _no_camera_mode():
+            image = hardware.capture_face_at_position(
+                pan,
+                tilt,
+                simulate_camera=True,
+                face_wait_seconds=_setting_float("face_sim_wait_seconds"),
+            )
+        else:
+            image = hardware.capture_face_at_position(pan, tilt)
         matched, message = _face_result(image)
         if not matched:
             return {"success": False, "message": message or "人脸识别失败"}, 401
@@ -1325,6 +1591,11 @@ def _run_tag_test_job(app, job, pan, tilt, laser_delay, align_timeout):
                 if job.cancel_event.is_set():
                     job.cancelled("排队期间已取消，未执行硬件操作")
                     return
+                no_camera = _no_camera_mode()
+                face_kwargs = {}
+                if no_camera:
+                    face_kwargs["simulate_camera"] = True
+                    face_kwargs["face_wait_seconds"] = _setting_float("face_sim_wait_seconds")
                 face_result = hardware.capture_face_until_matched(
                     pan,
                     tilt,
@@ -1332,6 +1603,7 @@ def _run_tag_test_job(app, job, pan, tilt, laser_delay, align_timeout):
                     deadline=time.monotonic() + _tag_face_timeout(),
                     cancel_event=job.cancel_event,
                     on_stage=job.stage,
+                    **face_kwargs,
                 ) or {}
                 face_status = str(face_result.get("status") or "hardware_error")
                 attempts = int(face_result.get("attempts") or 0)
@@ -1358,6 +1630,13 @@ def _run_tag_test_job(app, job, pan, tilt, laser_delay, align_timeout):
                     job.cancelled("用户取消，已停止测试")
                     return
 
+                point_kwargs = {}
+                if no_camera:
+                    try:
+                        point_kwargs["target_angles"] = _resolve_quad_target_for_tag(job.tag_id)
+                    except ValueError as exc:
+                        job.fail("tag_not_found", str(exc), stage="align")
+                        return
                 point = hardware.point_to_cabinet_status(
                     job.tag_id,
                     delay=laser_delay,
@@ -1365,6 +1644,7 @@ def _run_tag_test_job(app, job, pan, tilt, laser_delay, align_timeout):
                     cancel_event=job.cancel_event,
                     on_stage=job.stage,
                     lost_timeout=_tag_lost_timeout(),
+                    **point_kwargs,
                 ) or {}
                 status = str(point.get("status") or "hardware_error")
                 if status == "aligned":
@@ -1652,7 +1932,16 @@ def _point_to_cabinet_safely(app, application_id, cabinet_number, delay, timeout
                 except ValueError as exc:
                     _set_guidance_status(application_id, "invalid_tag", str(exc))
                     return
-                point = hardware.point_to_cabinet_status(tag_id, delay=delay, timeout=timeout) or {}
+                point_kwargs = {}
+                if _no_camera_mode():
+                    try:
+                        point_kwargs["target_angles"] = _resolve_quad_target_for_tag(tag_id)
+                    except ValueError as exc:
+                        _set_guidance_status(application_id, "lost", str(exc))
+                        return
+                point = hardware.point_to_cabinet_status(
+                    tag_id, delay=delay, timeout=timeout, **point_kwargs
+                ) or {}
                 status = str(point.get("status") or "hardware_error")
                 if status not in {"aligned", "lost", "timeout", "cancelled", "hardware_error"}:
                     status = "hardware_error"
@@ -1695,7 +1984,15 @@ def _command_worker(app, equipment_name):
             try:
                 pan = _setting_float("face_pan_angle")
                 tilt = _setting_float("face_tilt_angle")
-                image = hardware.capture_face_at_position(pan, tilt)
+                if _no_camera_mode():
+                    image = hardware.capture_face_at_position(
+                        pan,
+                        tilt,
+                        simulate_camera=True,
+                        face_wait_seconds=_setting_float("face_sim_wait_seconds"),
+                    )
+                else:
+                    image = hardware.capture_face_at_position(pan, tilt)
                 matched, message = _face_result(image)
                 if not matched:
                     logger.warning("ESP32 命令人脸验证未通过: %s", message)
