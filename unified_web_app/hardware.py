@@ -17,6 +17,27 @@ from contextlib import contextmanager
 logger = logging.getLogger(__name__)
 NO_CAMERA_SIMULATED_IMAGE = "__NO_CAMERA_SIMULATED_FACE__"
 
+# 每次人脸识别拍到的照片都留一份，方便事后核对（可用 PARTS_FACE_CAPTURE_DIR 覆盖）。
+FACE_CAPTURE_DIR = os.environ.get("PARTS_FACE_CAPTURE_DIR") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "instance", "face_captures"
+)
+
+
+def _save_face_capture(jpeg_bytes, label=""):
+    """把一张人脸识别用的 JPEG 原样落盘，返回保存路径（失败返回空字符串）。"""
+    try:
+        os.makedirs(FACE_CAPTURE_DIR, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S") + "_%03d" % (int(time.time() * 1000) % 1000)
+        suffix = ("_" + label) if label else ""
+        path = os.path.join(FACE_CAPTURE_DIR, "face_%s%s.jpg" % (stamp, suffix))
+        with open(path, "wb") as handle:
+            handle.write(jpeg_bytes)
+        logger.info("已保存人脸识别照片: %s (%d bytes)", path, len(jpeg_bytes))
+        return path
+    except Exception:
+        logger.exception("保存人脸识别照片失败")
+        return ""
+
 
 class HardwareUnavailable(RuntimeError):
     """Raised when an optional capability is not configured or installed."""
@@ -327,7 +348,9 @@ class HardwareService:
                 image = Image.fromarray(frame)
                 output = io.BytesIO()
                 image.save(output, format="JPEG", quality=88)
-                return base64.b64encode(output.getvalue()).decode("ascii")
+                raw = output.getvalue()
+                _save_face_capture(raw, "borrow")
+                return base64.b64encode(raw).decode("ascii")
             finally:
                 self._release_camera(camera)
 
@@ -515,7 +538,9 @@ class HardwareService:
                             stream = io.BytesIO()
                             camera.capture_file(stream, format="jpeg")
                             self._check_operation(deadline, cancellation)
-                            payload = base64.b64encode(stream.getvalue()).decode("utf-8")
+                            raw = stream.getvalue()
+                            _save_face_capture(raw, "tagtest_%d" % attempts)
+                            payload = base64.b64encode(raw).decode("utf-8")
                         finally:
                             try:
                                 camera.stop()
@@ -666,7 +691,9 @@ class HardwareService:
 
                         self._check_operation(deadline, cancellation)
                         camera = Picamera2()
-                        detector = apriltag.apriltag("tag36h11", threads=4)
+                        # decimate=1.0: 全分辨率检测；默认 2.0 会把 1920x1080 缩半，
+                        # 画面里 40~65px 的 AprilTag 常被漏检（实测 3/6 个 vs 6/6 个）。
+                        detector = apriltag.apriltag("tag36h11", threads=4, decimate=1.0)
                         self._check_operation(deadline, cancellation)
                         camera.configure(
                             camera.create_preview_configuration(main={"size": (1920, 1080)})
