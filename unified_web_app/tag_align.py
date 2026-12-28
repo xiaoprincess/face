@@ -37,9 +37,6 @@ PID_KI = 0.8
 PID_KD = 1
 SPEED_LIMIT = (-150, 150)
 ALIGN_TOLERANCE_DEGREES = 0.3
-# 激光器装在摄像头光轴下方约 3cm（正值=下方，负值=上方）。
-# 对准时让相机轴略高于标签中心，激光点才能落在标签中心。
-LASER_OFFSET_M = 0.03
 # The tuned lookAt() gave up after 30 frames (~2.3 s at 1080p).  Two seconds is
 # shorter than auto-exposure settling and the gimbal's post-move vibration, so
 # the default is now a time window.  max_lost_frames stays available for callers
@@ -238,14 +235,7 @@ def align_to_tag(
             last_pitch = math.degrees(math.atan2(ty, tz))
             distance = tz
 
-            # 激光在镜头光轴下方 LASER_OFFSET_M 米：补偿角 = atan(offset / 距离)。
-            # 让标签中心落在相机轴下方 laser_offset_deg 处，激光点才对准标签中心。
-            laser_offset_deg = math.degrees(
-                math.atan2(LASER_OFFSET_M, max(distance, 0.05))
-            )
-            aim_pitch = last_pitch - laser_offset_deg
-
-            if abs(last_yaw) <= tolerance and abs(aim_pitch) <= tolerance:
+            if abs(last_yaw) <= tolerance and abs(last_pitch) <= tolerance:
                 emit(STAGE_ALIGN)
                 if interrupted() is not None:
                     return outcome
@@ -266,7 +256,7 @@ def align_to_tag(
                 x_motor.setSpeed(-x_pid(last_yaw))
                 if interrupted() is not None:
                     return outcome
-                y_motor.setSpeed(-y_pid(aim_pitch))
+                y_motor.setSpeed(-y_pid(last_pitch))
     except Exception as exc:  # hardware, estimation and camera errors
         return finish(
             STATUS_ERROR,
