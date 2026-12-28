@@ -22,10 +22,12 @@ from contextlib import nullcontext
 
 TAG_FAMILY = "tag36h11"
 TAG_SIZE_METERS = 0.05
-FOCAL_X = 947.0
-FOCAL_Y = 947.0
-FRAME_WIDTH = 1920
-FRAME_HEIGHT = 1080
+# 1640x1232 全视野（2x2 binned，覆盖整个传感器）；1920x1080 是中央 1:1 裁切，
+# 视野只有约 58%。像素焦距按传感器比例减半：947 / 2 = 473.5。
+FOCAL_X = 473.5
+FOCAL_Y = 473.5
+FRAME_WIDTH = 1640
+FRAME_HEIGHT = 1232
 PRINCIPAL_X = FRAME_WIDTH / 2
 PRINCIPAL_Y = FRAME_HEIGHT / 2
 

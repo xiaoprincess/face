@@ -696,7 +696,8 @@ class HardwareService:
                         detector = apriltag.apriltag("tag36h11", threads=4, decimate=1.0)
                         self._check_operation(deadline, cancellation)
                         camera.configure(
-                            camera.create_preview_configuration(main={"size": (1920, 1080)})
+                            # 1640x1232 = 全视野（2x2 binning）；1920x1080 是中央裁切视野太窄
+                            camera.create_preview_configuration(main={"size": (1640, 1232)})
                         )
                         self._check_operation(deadline, cancellation)
                         camera.start()

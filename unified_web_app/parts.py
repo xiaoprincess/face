@@ -1820,6 +1820,28 @@ def device_tag_test_cancel_api(request_id):
     return jsonify({"success": True, "message": "已请求停止测试", **job.snapshot()})
 
 
+@parts_bp.route("/api/device/jog", methods=["POST"])
+def device_jog_api():
+    """设备令牌鉴权的云台点动：delta_pan=水平(左右)，delta_tilt=俯仰(上下)，单位度，-90~90。"""
+    if not _device_token_configured():
+        return jsonify({"success": False, "message": "设备接口未配置 PARTS_DEVICE_TOKEN"}), 503
+    if not _device_authorized():
+        return jsonify({"success": False, "message": "设备认证失败"}), 401
+    data = request.get_json(silent=True) or {}
+    try:
+        delta_pan = float(data.get("delta_pan", 0.0) or 0.0)
+        delta_tilt = float(data.get("delta_tilt", 0.0) or 0.0)
+        if not (-90.0 <= delta_pan <= 90.0 and -90.0 <= delta_tilt <= 90.0):
+            raise ValueError("单次转动角度需在 -90 到 90 度之间")
+        with device_borrow_lock:
+            position = hardware.jog_angles(delta_pan, delta_tilt)
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    except HardwareUnavailable as exc:
+        return jsonify({"success": False, "message": str(exc)}), 503
+    return jsonify({"success": True, "position": position, "message": "云台已移动"})
+
+
 @parts_bp.route("/api/face/verify", methods=["POST"])
 def face_verify_api():
     if not _device_authorized():
