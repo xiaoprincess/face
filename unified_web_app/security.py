@@ -12,6 +12,7 @@ UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 DEVICE_ENDPOINTS = frozenset({
     "parts.device_borrow_api",
     "parts.device_tag_test_start_api",
+    "parts.device_jog_api",
     "parts.device_tag_test_cancel_api",
     "parts.face_verify_api",
     "parts.face_apply_api",
